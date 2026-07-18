@@ -44,6 +44,7 @@ struct LaneDetectorConfig {
     int sustainedMotionFrames = 3;
     int departureConfirmFrames = 3;
     int departureClearFrames = 3;
+    double minimumColorSupport = 0.18;
 
     // Offset is normalized by half of the detected lane width.
     // 0.35 means the camera center moved 35% of the center-to-boundary distance.
@@ -111,6 +112,7 @@ private:
     LaneState latchedState_ = LaneState::Tracking;
     int departureEvidenceFrames_ = 0;
     int recoveryEvidenceFrames_ = 0;
+    mutable cv::Mat laneColorSupport_;
 
     cv::Mat buildLaneFeatures(const cv::Mat& frame) const;
     cv::Mat applyRegionOfInterest(const cv::Mat& image) const;

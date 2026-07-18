@@ -82,6 +82,12 @@ cv::Mat LaneDetector::buildLaneFeatures(const cv::Mat& frame) const {
     cv::dilate(appearanceMask, appearanceMask,
                cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
 
+    // Keep a stricter white/yellow support map for line scoring. Bright road
+    // shoulders may pass the adaptive brightness gate, but should not win over
+    // actual painted marking evidence.
+    cv::dilate(laneColorMask, laneColorSupport_,
+               cv::getStructuringElement(cv::MORPH_RECT, cv::Size(9, 9)));
+
     // A feature must have both marking-like appearance and edge/gradient
     // evidence. This eliminates much of the random texture on gravel roads.
     cv::Mat edgeEvidence;
@@ -140,6 +146,18 @@ LaneDetector::Observation LaneDetector::detectLineObservations(
         if (!std::isfinite(slope) || std::abs(slope) < config_.minAbsSlope) continue;
 
         const double midpointX = (segment[0] + segment[2]) * 0.5;
+        double colorSupport = 1.0;
+        if (!laneColorSupport_.empty() && laneColorSupport_.size() == roiEdges.size()) {
+            cv::LineIterator iterator(laneColorSupport_,
+                                      cv::Point(segment[0], segment[1]),
+                                      cv::Point(segment[2], segment[3]), 8);
+            int supported = 0;
+            for (int index = 0; index < iterator.count; ++index, ++iterator) {
+                if (**iterator > 0) ++supported;
+            }
+            colorSupport = supported / static_cast<double>(std::max(1, iterator.count));
+        }
+        if (colorSupport < config_.minimumColorSupport) continue;
         if (slope < 0.0 && midpointX < centerX) {
             leftSegments.push_back(segment);
         } else if (slope > 0.0 && midpointX > centerX) {
@@ -558,6 +576,13 @@ LaneDetectionResult LaneDetector::process(const cv::Mat& frame) {
     } else {
         result.state = LaneState::NoLane;
         result.confidence = 0.0;
+    }
+
+    // A retained track may keep the overlay continuous through an occlusion,
+    // but it is not a fresh observation and must never generate an alert.
+    if (!result.leftObserved || !result.rightObserved) {
+        result.state = leftTrack_.has_value() || rightTrack_.has_value()
+                           ? LaneState::PartialLane : LaneState::NoLane;
     }
 
     const bool requestedDeparture = result.state == LaneState::DepartingLeft ||
