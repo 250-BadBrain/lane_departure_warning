@@ -1,4 +1,5 @@
 #include "LaneDetector.h"
+#include "VehicleDetector.h"
 
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
@@ -8,12 +9,14 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 enum class PreviewMode {
@@ -25,8 +28,11 @@ enum class PreviewMode {
 struct Options {
     std::string input;
     std::string output;
+    std::string vehicleModel = "yolo11n.onnx";
     PreviewMode previewMode = PreviewMode::RoiEdges;
     bool noDisplay = false;
+    bool vehicleDetectionEnabled = true;
+    int vehicleDetectionInterval = 5;
 };
 
 void printUsage(const char* program) {
@@ -34,7 +40,9 @@ void printUsage(const char* program) {
         << "Usage:\n"
         << "  " << program
         << " <video_path|camera_index> [output_video] "
-           "[--preview=original|edges|roi] [--debug] [--no-display]\n\n"
+           "[--preview=original|edges|roi] [--vehicle-model=<onnx_path>] "
+           "[--vehicle-interval=<frames>] [--no-vehicle-detection] [--debug] "
+           "[--no-display]\n\n"
         << "Examples:\n"
         << "  " << program << " road.mp4\n"
         << "  " << program << " road.mp4 result.mp4 --preview=roi\n"
@@ -74,6 +82,25 @@ std::optional<Options> parseOptions(int argc, char** argv) {
             options.previewMode = PreviewMode::RoiEdges;
         } else if (arg == "--no-display") {
             options.noDisplay = true;
+        } else if (arg == "--no-vehicle-detection") {
+            options.vehicleDetectionEnabled = false;
+        } else if (arg.rfind("--vehicle-model=", 0) == 0) {
+            options.vehicleModel = arg.substr(std::string("--vehicle-model=").size());
+            if (options.vehicleModel.empty()) {
+                std::cerr << "Vehicle model path cannot be empty\n";
+                return std::nullopt;
+            }
+        } else if (arg.rfind("--vehicle-interval=", 0) == 0) {
+            try {
+                options.vehicleDetectionInterval = std::stoi(
+                    arg.substr(std::string("--vehicle-interval=").size()));
+            } catch (const std::exception&) {
+                options.vehicleDetectionInterval = 0;
+            }
+            if (options.vehicleDetectionInterval < 1) {
+                std::cerr << "Vehicle detection interval must be at least 1\n";
+                return std::nullopt;
+            }
         } else if (arg.rfind("--preview=", 0) == 0) {
             const std::string value = arg.substr(std::string("--preview=").size());
             const auto mode = parsePreviewMode(value);
@@ -257,6 +284,30 @@ cv::Mat makeDetectionPreview(const LaneDetectionResult& result,
     return preview;
 }
 
+void drawVehicleDetections(cv::Mat& image,
+                           const std::vector<VehicleDetection>& detections) {
+    for (const VehicleDetection& detection : detections) {
+        const cv::Scalar color(255, 220, 0);
+        cv::rectangle(image, detection.box, color, 2, cv::LINE_AA);
+
+        std::ostringstream label;
+        label << VehicleDetector::className(detection.classId) << ' '
+              << std::fixed << std::setprecision(2) << detection.confidence;
+        const std::string text = label.str();
+        int baseline = 0;
+        const cv::Size textSize = cv::getTextSize(
+            text, cv::FONT_HERSHEY_SIMPLEX, 0.55, 1, &baseline);
+        const int textY = std::max(textSize.height + 4, detection.box.y);
+        cv::rectangle(image,
+                      cv::Point(detection.box.x, textY - textSize.height - 5),
+                      cv::Point(detection.box.x + textSize.width + 6, textY + 2),
+                      color, cv::FILLED);
+        cv::putText(image, text, cv::Point(detection.box.x + 3, textY - 3),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(20, 20, 20),
+                    1, cv::LINE_AA);
+    }
+}
+
 void initializeWindows(const cv::Size& frameSize) {
     constexpr const char* kProcessingWindow = "1 - Frame Processing";
     constexpr const char* kResultWindow = "2 - Lane Detection Result";
@@ -306,6 +357,17 @@ int main(int argc, char** argv) {
     }
 
     LaneDetector detector;
+    std::optional<AsyncVehicleDetector> vehicleDetector;
+    VehicleTracker vehicleTracker;
+    std::uint64_t latestVehicleSnapshot = 0;
+    if (options.vehicleDetectionEnabled) {
+        vehicleDetector.emplace(options.vehicleModel);
+        if (!vehicleDetector->isReady()) {
+            std::cerr << "Vehicle model load failed: "
+                      << vehicleDetector->error() << '\n';
+            return 1;
+        }
+    }
     cv::VideoWriter writer;
     bool writerInitialized = false;
     bool windowsInitialized = false;
@@ -318,6 +380,18 @@ int main(int argc, char** argv) {
     while (capture.read(frame)) {
         const auto processingStart = std::chrono::steady_clock::now();
         LaneDetectionResult result = detector.process(frame);
+        if (vehicleDetector.has_value()) {
+            if (frameCount % static_cast<std::size_t>(options.vehicleDetectionInterval) == 0U) {
+                vehicleDetector->submit(frame);
+            }
+            const VehicleDetectionSnapshot snapshot = vehicleDetector->latestSnapshot();
+            if (snapshot.sequence != latestVehicleSnapshot) {
+                vehicleTracker.reset(snapshot);
+                latestVehicleSnapshot = snapshot.sequence;
+            }
+            vehicleTracker.track(frame);
+            drawVehicleDetections(result.annotatedFrame, vehicleTracker.detections());
+        }
         const auto processingEnd = std::chrono::steady_clock::now();
 
         if (result.annotatedFrame.empty()) {
