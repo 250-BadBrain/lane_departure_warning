@@ -158,6 +158,34 @@ LaneDetector::Observation LaneDetector::detectLineObservations(
             colorSupport = supported / static_cast<double>(std::max(1, iterator.count));
         }
         if (colorSupport < config_.minimumColorSupport) continue;
+        // A painted marking has support across a narrow strip perpendicular to
+        // its edge. A road-surface transition is usually a single supported
+        // edge, even when it is bright.
+        if (!laneColorSupport_.empty()) {
+            const double length = std::hypot(dx, dy);
+            const double normalX = -dy / length;
+            const double normalY = dx / length;
+            cv::LineIterator stripeIterator(laneColorSupport_,
+                                            cv::Point(segment[0], segment[1]),
+                                            cv::Point(segment[2], segment[3]), 8);
+            int stripeSamples = 0;
+            int stripLikeSamples = 0;
+            for (int index = 0; index < stripeIterator.count; ++index, ++stripeIterator) {
+                if (index % 4 != 0) continue;
+                const cv::Point point = stripeIterator.pos();
+                int supportWidth = 0;
+                for (int offset = -5; offset <= 5; ++offset) {
+                    const int x = std::clamp(static_cast<int>(std::lround(point.x + normalX * offset)),
+                                             0, laneColorSupport_.cols - 1);
+                    const int y = std::clamp(static_cast<int>(std::lround(point.y + normalY * offset)),
+                                             0, laneColorSupport_.rows - 1);
+                    if (laneColorSupport_.at<uchar>(y, x) > 0) ++supportWidth;
+                }
+                ++stripeSamples;
+                if (supportWidth >= config_.minimumStripeWidthPixels) ++stripLikeSamples;
+            }
+            if (stripLikeSamples < stripeSamples * 0.45) continue;
+        }
         const std::optional<CurveModel>& prediction =
             slope < 0.0 ? leftTrack_ : rightTrack_;
         if (prediction.has_value() &&

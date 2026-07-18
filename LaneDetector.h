@@ -46,6 +46,7 @@ struct LaneDetectorConfig {
     int departureClearFrames = 3;
     double minimumColorSupport = 0.18;
     double trackSearchBandRatio = 0.08;
+    int minimumStripeWidthPixels = 3;
 
     // Offset is normalized by half of the detected lane width.
     // 0.35 means the camera center moved 35% of the center-to-boundary distance.
