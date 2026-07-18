@@ -41,6 +41,9 @@ struct LaneDetectorConfig {
     double smoothingAlpha = 0.45;
     int maxMissedFrames = 3;
     double maxTrackJumpRatio = 0.12;
+    int sustainedMotionFrames = 3;
+    int departureConfirmFrames = 3;
+    int departureClearFrames = 3;
 
     // Offset is normalized by half of the detected lane width.
     // 0.35 means the camera center moved 35% of the center-to-boundary distance.
@@ -91,6 +94,8 @@ private:
         int inlierCount = 0;
         int sampleCount = 0;
         double meanResidual = 1.0;
+        double lastMotion = 0.0;
+        int consistentMotionFrames = 0;
     };
 
     struct Observation {
@@ -103,6 +108,9 @@ private:
     LaneDetectorConfig config_;
     std::optional<CurveModel> leftTrack_;
     std::optional<CurveModel> rightTrack_;
+    LaneState latchedState_ = LaneState::Tracking;
+    int departureEvidenceFrames_ = 0;
+    int recoveryEvidenceFrames_ = 0;
 
     cv::Mat buildLaneFeatures(const cv::Mat& frame) const;
     cv::Mat applyRegionOfInterest(const cv::Mat& image) const;

@@ -13,6 +13,9 @@ LaneDetector::LaneDetector(LaneDetectorConfig config) : config_(config) {}
 void LaneDetector::reset() {
     leftTrack_.reset();
     rightTrack_.reset();
+    latchedState_ = LaneState::Tracking;
+    departureEvidenceFrames_ = 0;
+    recoveryEvidenceFrames_ = 0;
 }
 
 cv::Mat LaneDetector::buildLaneFeatures(const cv::Mat& frame) const {
@@ -362,11 +365,21 @@ void LaneDetector::updateTrack(std::optional<CurveModel>& track,
                                       track->b * referenceY + track->c;
             const double observedX = observation->a * referenceY * referenceY +
                                      observation->b * referenceY + observation->c;
-            if (std::abs(observedX - predictedX) > config_.maxTrackJumpRatio) {
+            const double motion = observedX - predictedX;
+            const bool largeJump = std::abs(motion) > config_.maxTrackJumpRatio;
+            const bool sameDirection = track->lastMotion * motion > 0.0;
+            if (largeJump && (!sameDirection ||
+                              track->consistentMotionFrames < config_.sustainedMotionFrames)) {
+                track->lastMotion = motion;
+                track->consistentMotionFrames = sameDirection
+                    ? track->consistentMotionFrames + 1 : 1;
                 ++track->missedFrames;
                 if (track->missedFrames > config_.maxMissedFrames) track.reset();
                 return;
             }
+            track->lastMotion = motion;
+            track->consistentMotionFrames = sameDirection
+                ? track->consistentMotionFrames + 1 : 0;
             const double alpha = std::clamp(config_.smoothingAlpha, 0.0, 1.0);
             track->a = alpha * observation->a + (1.0 - alpha) * track->a;
             track->b = alpha * observation->b + (1.0 - alpha) * track->b;
@@ -547,6 +560,35 @@ LaneDetectionResult LaneDetector::process(const cv::Mat& frame) {
         result.confidence = 0.0;
     }
 
+    const bool requestedDeparture = result.state == LaneState::DepartingLeft ||
+                                   result.state == LaneState::DepartingRight;
+    if (requestedDeparture) {
+        if (result.state == latchedState_) {
+            departureEvidenceFrames_ = config_.departureConfirmFrames;
+        } else {
+            ++departureEvidenceFrames_;
+            if (departureEvidenceFrames_ >= config_.departureConfirmFrames) {
+                latchedState_ = result.state;
+                recoveryEvidenceFrames_ = 0;
+            } else {
+                result.state = LaneState::Tracking;
+            }
+        }
+    } else {
+        departureEvidenceFrames_ = 0;
+        if (latchedState_ == LaneState::DepartingLeft ||
+            latchedState_ == LaneState::DepartingRight) {
+            ++recoveryEvidenceFrames_;
+            if (recoveryEvidenceFrames_ < config_.departureClearFrames) {
+                result.state = latchedState_;
+            } else {
+                latchedState_ = result.state;
+                recoveryEvidenceFrames_ = 0;
+            }
+        } else {
+            latchedState_ = result.state;
+        }
+    }
     result.message = stateText(result.state);
 
     const bool warning = result.state == LaneState::DepartingLeft ||
