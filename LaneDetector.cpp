@@ -357,6 +357,16 @@ void LaneDetector::updateTrack(std::optional<CurveModel>& track,
         if (!track.has_value()) {
             track = observation;
         } else {
+            const double referenceY = 0.90;
+            const double predictedX = track->a * referenceY * referenceY +
+                                      track->b * referenceY + track->c;
+            const double observedX = observation->a * referenceY * referenceY +
+                                     observation->b * referenceY + observation->c;
+            if (std::abs(observedX - predictedX) > config_.maxTrackJumpRatio) {
+                ++track->missedFrames;
+                if (track->missedFrames > config_.maxMissedFrames) track.reset();
+                return;
+            }
             const double alpha = std::clamp(config_.smoothingAlpha, 0.0, 1.0);
             track->a = alpha * observation->a + (1.0 - alpha) * track->a;
             track->b = alpha * observation->b + (1.0 - alpha) * track->b;

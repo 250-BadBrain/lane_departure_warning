@@ -40,6 +40,7 @@ struct LaneDetectorConfig {
     // Exponential moving average: larger = follows new observations faster.
     double smoothingAlpha = 0.45;
     int maxMissedFrames = 3;
+    double maxTrackJumpRatio = 0.12;
 
     // Offset is normalized by half of the detected lane width.
     // 0.35 means the camera center moved 35% of the center-to-boundary distance.

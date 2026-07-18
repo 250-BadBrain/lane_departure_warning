@@ -81,6 +81,7 @@ Windows Release 版本通常位于：
 - `cannyMedianScale` / `cannyHighScale`：自适应 Canny 的低、高阈值比例；砂石纹理误检多时可适当提高比例
 - `minAbsSlope`：过滤近似水平的非车道线段
 - Hough 候选线段会先进行 RANSAC 内点筛选，再做直线拟合；短线、护栏和局部纹理不会轻易拉偏车道边界
+- `maxTrackJumpRatio`：新线在参考位置相对上一帧允许的最大归一化跳动；超过该值会拒绝该帧观测并降低置信度
 - `smoothingAlpha`：车道线跟随速度与稳定性的权衡
 - `departureThreshold`：偏离报警阈值
 - `cameraCenterOffsetRatio`：摄像头未安装在车体中心时用于校正
