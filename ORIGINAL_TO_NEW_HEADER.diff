@@ -1,0 +1,138 @@
+diff --git a/original/LaneDetector.h b/LaneDetector.h
+index 7dde5b8..c6311ce 100644
+--- a/original/LaneDetector.h
++++ b/LaneDetector.h
+@@ -1,39 +1,93 @@
+-class LaneDetector
+-{
+-private:
+-	double img_size;
+-	double img_center;
+-	bool left_flag = false;     // Tells us if there's left boundary of lane detected
+-	bool right_flag = false;    // Tells us if there's right boundary of lane detected
+-	cv::Point right_b;          // Members of both line equations of the lane boundaries:
+-	double right_m;             // y = m*x + b
+-	cv::Point left_b;           //
+-	double left_m;              //
+-
+-	
+-
+-public:
+-	// Apply Gaussian blurring to the input Image
+-	cv::Mat deNoise(cv::Mat inputImage);
+-
+-	// Filter the image to obtain only edges
+-	cv::Mat edgeDetector(cv::Mat img_noise);
+-
+-	// Mask the edges image to only care about ROI
+-	cv::Mat mask(cv::Mat img_edges);
+-
+-	// Detect Hough lines in masked edges image
+-	std::vector<cv::Vec4i> houghLines(cv::Mat img_mask);
+-
+-	// Sprt detected lines by their slope into right and left lines
+-	std::vector<std::vector<cv::Vec4i> > lineSeparation(std::vector<cv::Vec4i> lines, cv::Mat img_edges);
+-
+-	// Get only one line for each side of the lane
+-	std::vector<cv::Point> regression(std::vector<std::vector<cv::Vec4i> > left_right_lines, cv::Mat inputImage);
+-
+-	// Determine if the lane is turning or not by calculating the position of the vanishing point
+-	std::string predictTurn();
+-
+-	// Plot the resultant lane and turn prediction in the frame.
+-	int plotLane(cv::Mat inputImage, std::vector<cv::Point> lane, std::string turn);
+-};
+\ No newline at end of file
++#pragma once
++
++#include <opencv2/core.hpp>
++
++#include <optional>
++#include <string>
++#include <vector>
++
++struct LaneDetectorConfig {
++    // ROI trapezoid, all values are normalized to image width/height.
++    double roiTopY = 0.58;
++    double roiTopLeftX = 0.42;
++    double roiTopRightX = 0.58;
++    double roiBottomLeftX = 0.06;
++    double roiBottomRightX = 0.94;
++
++    int cannyLow = 60;
++    int cannyHigh = 180;
++    double minAbsSlope = 0.45;
++
++    // Exponential moving average: larger = follows new observations faster.
++    double smoothingAlpha = 0.25;
++    int maxMissedFrames = 8;
++
++    // Offset is normalized by half of the detected lane width.
++    // 0.35 means the camera center moved 35% of the center-to-boundary distance.
++    double departureThreshold = 0.35;
++
++    // Compensates for a camera that is not mounted at the vehicle center.
++    // Positive values move the assumed vehicle center to the right.
++    double cameraCenterOffsetRatio = 0.0;
++};
++
++enum class LaneState {
++    NoLane,
++    PartialLane,
++    Tracking,
++    DepartingLeft,
++    DepartingRight
++};
++
++struct LaneDetectionResult {
++    cv::Mat annotatedFrame;
++    cv::Mat edgeImage;
++    cv::Mat roiImage;
++
++    LaneState state = LaneState::NoLane;
++    bool leftObserved = false;
++    bool rightObserved = false;
++    double normalizedOffset = 0.0;
++    double confidence = 0.0;
++    std::string message;
++};
++
++class LaneDetector {
++public:
++    explicit LaneDetector(LaneDetectorConfig config = {});
++
++    LaneDetectionResult process(const cv::Mat& frame);
++    void reset();
++
++private:
++    struct LineModel {
++        // x = a * y + b. This form is stable for steep lane lines.
++        double a = 0.0;
++        double b = 0.0;
++        int missedFrames = 0;
++    };
++
++    struct Observation {
++        std::optional<LineModel> left;
++        std::optional<LineModel> right;
++        int leftSegmentCount = 0;
++        int rightSegmentCount = 0;
++    };
++
++    LaneDetectorConfig config_;
++    std::optional<LineModel> leftTrack_;
++    std::optional<LineModel> rightTrack_;
++
++    cv::Mat buildLaneFeatures(const cv::Mat& frame) const;
++    cv::Mat applyRegionOfInterest(const cv::Mat& image) const;
++    Observation detectLineObservations(const cv::Mat& roiEdges) const;
++
++    static std::optional<LineModel> fitLineModel(
++        const std::vector<cv::Vec4i>& segments);
++    void updateTrack(std::optional<LineModel>& track,
++                     const std::optional<LineModel>& observation);
++
++    static double xAtY(const LineModel& line, double y);
++    static cv::Point clippedPoint(double x, double y, const cv::Size& size);
++    static std::string stateText(LaneState state);
++};

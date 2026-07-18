@@ -1,0 +1,22 @@
+# Historical implementation kept locally for reference; it is not part of
+# the maintained code line or rollback history.
+/original/
+
+# Generated build products and local CMake state.
+/build/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+
+# Source/test recordings and processed outputs are local artifacts.
+*.mp4
+*.avi
+*.mov
+
+# Editor and OS files.
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini

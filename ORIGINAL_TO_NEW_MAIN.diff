@@ -1,0 +1,241 @@
+diff --git a/original/main.cpp b/main.cpp
+index 88723e0..6028fe8 100644
+--- a/original/main.cpp
++++ b/main.cpp
+@@ -1,78 +1,157 @@
+-#include <iostream>
+-#include <string>
+-#include <vector>
+-#include <opencv2/opencv.hpp>
+-#include "LaneDetector.h"
+-
+-/**
+-*@brief Function main that runs the main algorithm of the lane detection.
+-*@brief It will read a video of a car in the highway and it will output the
+-*@brief same video but with the plotted detected lane
+-*@param argv[] is a string to the full path of the demo video
+-*@return flag_plot tells if the demo has sucessfully finished
+-*/
+-int main() 
+-{
+-    LaneDetector lanedetector;  // 定义车道线检测对象
+-    cv::Mat frame;
+-    cv::Mat img_denoise;
+-    cv::Mat img_edges;
+-    cv::Mat img_mask;
+-    std::vector<cv::Vec4i> lines;
+-    std::vector<std::vector<cv::Vec4i> > left_right_lines;
+-    std::vector<cv::Point> lane;
+-    std::string turn;
+-    int flag_plot = -1;         // 返回值
+-
+- 	//VideoCapture capture("vTest.avi");	//打开视频文件 
+-	// 手机IP摄像头（手机与电脑处于同一局域网下，例如同一热点，同一WiFi） 
+-	//VideoCapture capture("http://admin:admin@10.31.82.131:8081/");
+-    // 打开测试视频文件
+-    cv::VideoCapture cap("video_project.mp4");
+-    if (!cap.isOpened())
+-        return -1;
+-
+-    // 车道线检测算法主循环
+-    while (1) 
+-    {
+-        // 读入一帧图像，不成功则退出
+-        if (!cap.read(frame))
+-            break;
+-
+-        // 采用Gaussian滤波器去噪声
+-        img_denoise = lanedetector.deNoise(frame);
+-
+-        // 边缘检测
+-        img_edges = lanedetector.edgeDetector(img_denoise);
+-
+-        // 裁剪图像以获取ROI
+-        img_mask = lanedetector.mask(img_edges);
+-
+-        // 在ROI区域通过Hough变换得到Hough线
+-        lines = lanedetector.houghLines(img_mask);
+-
+-        if (!lines.empty())
+-        {
+-            // 分离左右车道线
+-            left_right_lines = lanedetector.lineSeparation(lines, img_edges);
+-
+-            // 采用回归法获取单边车道线
+-            lane = lanedetector.regression(left_right_lines, frame);
+-
+-            // 预测车道线是向左、向右还是直行
+-            turn = lanedetector.predictTurn();
+-
+-            // 在视频图上绘制车道线
+-            flag_plot = lanedetector.plotLane(frame, lane, turn);
+-        }
+-        else 
+-        {
+-            flag_plot = -1;
+-        }
+-
+-        // 在25ms以内等待到按键则退出
+-        if (cv::waitKey(25) >= 0) break; 
+-    }
+-
+-    return flag_plot;
+-}
+\ No newline at end of file
++#include "LaneDetector.h"
++
++#include <opencv2/highgui.hpp>
++#include <opencv2/videoio.hpp>
++
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <filesystem>
++#include <iostream>
++#include <optional>
++#include <string>
++
++namespace {
++struct Options {
++    std::string input;
++    std::string output;
++    bool debug = false;
++    bool noDisplay = false;
++};
++
++void printUsage(const char* program) {
++    std::cout
++        << "Usage:\n"
++        << "  " << program
++        << " <video_path|camera_index> [output_video] [--debug] [--no-display]\n\n"
++        << "Examples:\n"
++        << "  " << program << " road.mp4\n"
++        << "  " << program << " road.mp4 result.mp4 --debug\n"
++        << "  " << program << " 0 --debug\n";
++}
++
++std::optional<Options> parseOptions(int argc, char** argv) {
++    if (argc < 2) {
++        return std::nullopt;
++    }
++
++    Options options;
++    options.input = argv[1];
++    for (int i = 2; i < argc; ++i) {
++        const std::string arg = argv[i];
++        if (arg == "--debug") {
++            options.debug = true;
++        } else if (arg == "--no-display") {
++            options.noDisplay = true;
++        } else if (options.output.empty()) {
++            options.output = arg;
++        } else {
++            std::cerr << "Unknown argument: " << arg << '\n';
++            return std::nullopt;
++        }
++    }
++    return options;
++}
++
++bool isCameraIndex(const std::string& value) {
++    return !value.empty() &&
++           std::all_of(value.begin(), value.end(),
++                       [](unsigned char c) { return std::isdigit(c) != 0; });
++}
++
++int chooseFourcc(const std::string& outputPath) {
++    const std::string extension =
++        std::filesystem::path(outputPath).extension().string();
++    if (extension == ".avi" || extension == ".AVI") {
++        return cv::VideoWriter::fourcc('M', 'J', 'P', 'G');
++    }
++    return cv::VideoWriter::fourcc('m', 'p', '4', 'v');
++}
++}  // namespace
++
++int main(int argc, char** argv) {
++    const std::optional<Options> parsed = parseOptions(argc, argv);
++    if (!parsed.has_value()) {
++        printUsage(argv[0]);
++        return 2;
++    }
++    const Options options = *parsed;
++
++    cv::VideoCapture capture;
++    const bool cameraInput = isCameraIndex(options.input);
++    if (cameraInput) {
++        capture.open(std::stoi(options.input));
++    } else {
++        capture.open(options.input);
++    }
++
++    if (!capture.isOpened()) {
++        std::cerr << "Failed to open input: " << options.input << '\n';
++        return 1;
++    }
++
++    double fps = capture.get(cv::CAP_PROP_FPS);
++    if (!std::isfinite(fps) || fps < 1.0 || fps > 240.0) {
++        fps = 25.0;
++    }
++
++    LaneDetector detector;
++    cv::VideoWriter writer;
++    bool writerInitialized = false;
++    std::size_t frameCount = 0;
++
++    cv::Mat frame;
++    while (capture.read(frame)) {
++        LaneDetectionResult result = detector.process(frame);
++        if (result.annotatedFrame.empty()) {
++            continue;
++        }
++
++        if (!options.output.empty() && !writerInitialized) {
++            writer.open(options.output, chooseFourcc(options.output), fps,
++                        result.annotatedFrame.size(), true);
++            if (!writer.isOpened()) {
++                std::cerr << "Failed to open output video: "
++                          << options.output << '\n';
++                return 1;
++            }
++            writerInitialized = true;
++        }
++
++        if (writerInitialized) {
++            writer.write(result.annotatedFrame);
++        }
++
++        ++frameCount;
++
++        if (!options.noDisplay) {
++            cv::imshow("Lane Departure Warning", result.annotatedFrame);
++            if (options.debug) {
++                cv::imshow("Lane Features", result.edgeImage);
++                cv::imshow("Lane ROI", result.roiImage);
++            }
++
++            const int delayMs = cameraInput
++                ? 1
++                : std::max(1, static_cast<int>(std::lround(1000.0 / fps)));
++            const int key = cv::waitKey(delayMs) & 0xff;
++            if (key == 27 || key == 'q' || key == 'Q') {
++                break;
++            }
++        }
++
++    }
++
++    capture.release();
++    writer.release();
++    if (!options.noDisplay) {
++        cv::destroyAllWindows();
++    }
++
++    std::cout << "Processed " << frameCount << " frames";
++    if (!options.output.empty()) {
++        std::cout << ", output: " << options.output;
++    }
++    std::cout << '\n';
++    return 0;
++}

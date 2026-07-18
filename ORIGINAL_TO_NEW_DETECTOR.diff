@@ -1,0 +1,699 @@
+diff --git a/original/LaneDetector.cpp b/LaneDetector.cpp
+index e96fe59..0043b41 100644
+--- a/original/LaneDetector.cpp
++++ b/LaneDetector.cpp
+@@ -1,295 +1,398 @@
+-/**
+-*@file LaneDetector.cpp
+-*@author Miguel Maestre Trueba
+-*@brief Definition of all the function that form part of the LaneDetector class.
+-*@brief The class will take RGB images as inputs and will output the same RGB image but
+-*@brief with the plot of the detected lanes and the turn prediction.
+-*/
+-#include <string>
+-#include <vector>
+-#include <opencv2/opencv.hpp>   
+-#include "LaneDetector.h"
+-
+-// IMAGE BLURRING
+-/**
+-*@brief Apply gaussian filter to the input image to denoise it
+-*@param inputImage is the frame of a video in which the
+-*@param lane is going to be detected
+-*@return Blurred and denoised image
+-*/
+-cv::Mat LaneDetector::deNoise(cv::Mat inputImage) 
+-{
+-    cv::Mat output;
+-
+-    cv::GaussianBlur(inputImage, output, cv::Size(3, 3), 0, 0);
+-
+-    return output;
+-}
+-
+-// EDGE DETECTION
+-/**
+-*@brief Detect all the edges in the blurred frame by filtering the image
+-*@param img_noise is the previously blurred frame
+-*@return Binary image with only the edges represented in white
+-*/
+-cv::Mat LaneDetector::edgeDetector(cv::Mat img_noise) 
+-{
+-    cv::Mat output;
+-    cv::Mat kernel;
+-    cv::Point anchor;
+-
+-    // Convert image from RGB to gray
+-    cv::cvtColor(img_noise, output, cv::COLOR_RGB2GRAY);
+-    // Binarize gray image
+-    cv::threshold(output, output, 140, 255, cv::THRESH_BINARY);
+-
+-    // Create the kernel [-1 0 1]
+-    // This kernel is based on the one found in the
+-    // Lane Departure Warning System by Mathworks
+-    anchor = cv::Point(-1, -1);
+-    kernel = cv::Mat(1, 3, CV_32F);
+-    kernel.at<float>(0, 0) = -1;
+-    kernel.at<float>(0, 1) = 0;
+-    kernel.at<float>(0, 2) = 1;
+-
+-    // Filter the binary image to obtain the edges
+-    cv::filter2D(output, output, -1, kernel, anchor, 0, cv::BORDER_DEFAULT);
+-    cv::imshow("output", output);
+-    return output;
+-}
+-
+-// MASK THE EDGE IMAGE
+-/**
+-*@brief Mask the image so that only the edges that form part of the lane are detected
+-*@param img_edges is the edges image from the previous function
+-*@return Binary image with only the desired edges being represented
+-*/
+-cv::Mat LaneDetector::mask(cv::Mat img_edges) 
+-{
+-    cv::Mat output;
+-    cv::Mat mask = cv::Mat::zeros(img_edges.size(), img_edges.type());
+-    cv::Point pts[4] = {
+-        cv::Point(210, 720),
+-        cv::Point(550, 450),
+-        cv::Point(717, 450),
+-        cv::Point(1280, 720)
+-    };
+-
+-    // Create a binary polygon mask
+-    cv::fillConvexPoly(mask, pts, 4, cv::Scalar(255, 0, 0));
+-    // Multiply the edges image and the mask to get the output
+-    cv::bitwise_and(img_edges, mask, output);
+-
+-    return output;
+-}
+-
+-// HOUGH LINES
+-/**
+-*@brief Obtain all the line segments in the masked images which are going to be part of the lane boundaries
+-*@param img_mask is the masked binary image from the previous function
+-*@return Vector that contains all the detected lines in the image
+-*/
+-std::vector<cv::Vec4i> LaneDetector::houghLines(cv::Mat img_mask) 
+-{
+-    std::vector<cv::Vec4i> line;
+-
+-    // rho and theta are selected by trial and error
+-    HoughLinesP(img_mask, line, 1, CV_PI / 180, 20, 20, 30);
+-
+-    return line;
+-}
+-
+-// SORT RIGHT AND LEFT LINES
+-/**
+-*@brief Sort all the detected Hough lines by slope.
+-*@brief The lines are classified into right or left depending
+-*@brief on the sign of their slope and their approximate location
+-*@param lines is the vector that contains all the detected lines
+-*@param img_edges is used for determining the image center
+-*@return The output is a vector(2) that contains all the classified lines
+-*/
+-std::vector<std::vector<cv::Vec4i> > LaneDetector::lineSeparation(std::vector<cv::Vec4i> lines, cv::Mat img_edges) 
+-{
+-    std::vector<std::vector<cv::Vec4i> > output(2);
+-    size_t j = 0;
+-    cv::Point ini;
+-    cv::Point fini;
+-    double slope_thresh = 0.3;
+-    std::vector<double> slopes;
+-    std::vector<cv::Vec4i> selected_lines;
+-    std::vector<cv::Vec4i> right_lines, left_lines;
+-
+-    // Calculate the slope of all the detected lines
+-    for (auto i : lines) {
+-        ini = cv::Point(i[0], i[1]);
+-        fini = cv::Point(i[2], i[3]);
+-
+-        // Basic algebra: slope = (y1 - y0)/(x1 - x0)
+-        double slope = (static_cast<double>(fini.y) - static_cast<double>(ini.y)) / (static_cast<double>(fini.x) - static_cast<double>(ini.x) + 0.00001);
+-
+-        // If the slope is too horizontal, discard the line
+-        // If not, save them  and their respective slope
+-        if (std::abs(slope) > slope_thresh) {
+-            slopes.push_back(slope);
+-            selected_lines.push_back(i);
+-        }
+-    }
+-
+-    // Split the lines into right and left lines
+-    img_center = static_cast<double>((img_edges.cols / 2));
+-    while (j < selected_lines.size()) {
+-        ini = cv::Point(selected_lines[j][0], selected_lines[j][1]);
+-        fini = cv::Point(selected_lines[j][2], selected_lines[j][3]);
+-
+-        // Condition to classify line as left side or right side
+-        if (slopes[j] > 0 && fini.x > img_center && ini.x > img_center) {
+-            right_lines.push_back(selected_lines[j]);
+-            right_flag = true;
+-        }
+-        else if (slopes[j] < 0 && fini.x < img_center && ini.x < img_center) {
+-            left_lines.push_back(selected_lines[j]);
+-            left_flag = true;
+-        }
+-        j++;
+-    }
+-
+-    output[0] = right_lines;
+-    output[1] = left_lines;
+-
+-    return output;
+-}
+-
+-// REGRESSION FOR LEFT AND RIGHT LINES
+-/**
+-*@brief Regression takes all the classified line segments initial and final points and fits a new lines out of them using the method of least squares.
+-*@brief This is done for both sides, left and right.
+-*@param left_right_lines is the output of the lineSeparation function
+-*@param inputImage is used to select where do the lines will end
+-*@return output contains the initial and final points of both lane boundary lines
+-*/
+-std::vector<cv::Point> LaneDetector::regression(std::vector<std::vector<cv::Vec4i> > left_right_lines, cv::Mat inputImage) 
+-{
+-    std::vector<cv::Point> output(4);
+-    cv::Point ini;
+-    cv::Point fini;
+-    cv::Point ini2;
+-    cv::Point fini2;
+-    cv::Vec4d right_line;
+-    cv::Vec4d left_line;
+-    std::vector<cv::Point> right_pts;
+-    std::vector<cv::Point> left_pts;
+-
+-    // If right lines are being detected, fit a line using all the init and final points of the lines
+-    if (right_flag == true) {
+-        for (auto i : left_right_lines[0]) {
+-            ini = cv::Point(i[0], i[1]);
+-            fini = cv::Point(i[2], i[3]);
+-
+-            right_pts.push_back(ini);
+-            right_pts.push_back(fini);
+-        }
+-
+-        if (right_pts.size() > 0) {
+-            // The right line is formed here
+-            cv::fitLine(right_pts, right_line, cv::DIST_L2, 0, 0.01, 0.01);
+-            right_m = right_line[1] / right_line[0];
+-            right_b = cv::Point(right_line[2], right_line[3]);
+-        }
+-    }
+-
+-    // If left lines are being detected, fit a line using all the init and final points of the lines
+-    if (left_flag == true) {
+-        for (auto j : left_right_lines[1]) {
+-            ini2 = cv::Point(j[0], j[1]);
+-            fini2 = cv::Point(j[2], j[3]);
+-
+-            left_pts.push_back(ini2);
+-            left_pts.push_back(fini2);
+-        }
+-
+-        if (left_pts.size() > 0) {
+-            // The left line is formed here
+-            cv::fitLine(left_pts, left_line, cv::DIST_L2, 0, 0.01, 0.01);
+-            left_m = left_line[1] / left_line[0];
+-            left_b = cv::Point(left_line[2], left_line[3]);
+-        }
+-    }
+-
+-    // One the slope and offset points have been obtained, apply the line equation to obtain the line points
+-    int ini_y = inputImage.rows;
+-    int fin_y = 470;
+-
+-    double right_ini_x = ((ini_y - right_b.y) / right_m) + right_b.x;
+-    double right_fin_x = ((fin_y - right_b.y) / right_m) + right_b.x;
+-
+-    double left_ini_x = ((ini_y - left_b.y) / left_m) + left_b.x;
+-    double left_fin_x = ((fin_y - left_b.y) / left_m) + left_b.x;
+-
+-    output[0] = cv::Point(right_ini_x, ini_y);
+-    output[1] = cv::Point(right_fin_x, fin_y);
+-    output[2] = cv::Point(left_ini_x, ini_y);
+-    output[3] = cv::Point(left_fin_x, fin_y);
+-
+-    return output;
+-}
+-
+-// TURN PREDICTION
+-/**
+-*@brief Predict if the lane is turning left, right or if it is going straight
+-*@brief It is done by seeing where the vanishing point is with respect to the center of the image
+-*@return String that says if there is left or right turn or if the road is straight
+-*/
+-std::string LaneDetector::predictTurn() 
+-{
+-    std::string output;
+-    double vanish_x;
+-    double thr_vp = 10;
+-
+-    // The vanishing point is the point where both lane boundary lines intersect
+-    vanish_x = static_cast<double>(((right_m*right_b.x) - (left_m*left_b.x) - right_b.y + left_b.y) / (right_m - left_m));
+-
+-    // The vanishing points location determines where is the road turning
+-    if (vanish_x < (img_center - thr_vp))
+-        output = "Turn left";
+-    else if (vanish_x >(img_center + thr_vp))
+-        output = "Turn right";
+-    else if (vanish_x >= (img_center - thr_vp) && vanish_x <= (img_center + thr_vp))
+-        output = "Straight";
+-
+-    return output;
+-}
+-
+-// PLOT RESULTS
+-/**
+-*@brief This function plots both sides of the lane, the turn prediction message and a transparent polygon that covers the area inside the lane boundaries
+-*@param inputImage is the original captured frame
+-*@param lane is the vector containing the information of both lines
+-*@param turn is the output string containing the turn information
+-*@return The function returns a 0
+-*/
+-int LaneDetector::plotLane(cv::Mat inputImage, std::vector<cv::Point> lane, std::string turn) 
+-{
+-    std::vector<cv::Point> poly_points;
+-    cv::Mat output;
+-
+-    // Create the transparent polygon for a better visualization of the lane
+-    inputImage.copyTo(output);
+-    poly_points.push_back(lane[2]);
+-    poly_points.push_back(lane[0]);
+-    poly_points.push_back(lane[1]);
+-    poly_points.push_back(lane[3]);
+-    cv::fillConvexPoly(output, poly_points, cv::Scalar(0, 0, 255), cv::LINE_AA, 0);
+-    cv::addWeighted(output, 0.3, inputImage, 1.0 - 0.3, 0, inputImage);
+-
+-    // Plot both lines of the lane boundary
+-    cv::line(inputImage, lane[0], lane[1], cv::Scalar(0, 255, 255), 5, cv::LINE_AA);
+-    cv::line(inputImage, lane[2], lane[3], cv::Scalar(0, 255, 255), 5, cv::LINE_AA);
+-
+-    // Plot the turn message
+-    cv::putText(inputImage, turn, cv::Point(50, 90), cv::FONT_HERSHEY_COMPLEX_SMALL, 3, cv::Scalar(0, 255, 0), 1, cv::LINE_AA);
+-
+-    // Show the final output image
+-    cv::namedWindow("Lane", cv::WINDOW_AUTOSIZE);
+-    cv::imshow("Lane", inputImage);
+-    return 0;
+-}
+\ No newline at end of file
++#include "LaneDetector.h"
++
++#include <opencv2/imgproc.hpp>
++
++#include <algorithm>
++#include <cmath>
++#include <iomanip>
++#include <sstream>
++
++namespace {
++constexpr double kEpsilon = 1e-6;
++}  // namespace
++
++LaneDetector::LaneDetector(LaneDetectorConfig config) : config_(config) {}
++
++void LaneDetector::reset() {
++    leftTrack_.reset();
++    rightTrack_.reset();
++}
++
++cv::Mat LaneDetector::buildLaneFeatures(const cv::Mat& frame) const {
++    cv::Mat hls;
++    cv::cvtColor(frame, hls, cv::COLOR_BGR2HLS);
++
++    cv::Mat whiteMask;
++    cv::Mat yellowMask;
++    cv::inRange(hls, cv::Scalar(0, 175, 0), cv::Scalar(180, 255, 150), whiteMask);
++    cv::inRange(hls, cv::Scalar(10, 70, 70), cv::Scalar(45, 255, 255), yellowMask);
++
++    cv::Mat laneColorMask;
++    cv::bitwise_or(whiteMask, yellowMask, laneColorMask);
++
++    cv::Mat gray;
++    cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
++    cv::GaussianBlur(gray, gray, cv::Size(5, 5), 0.0);
++
++    cv::Mat edges;
++    cv::Canny(gray, edges, config_.cannyLow, config_.cannyHigh);
++
++    // Keep edges close to likely white/yellow lane markings. Dilation makes the
++    // color gate less brittle under compression and motion blur.
++    cv::Mat expandedColorMask;
++    cv::dilate(laneColorMask, expandedColorMask,
++               cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
++
++    cv::Mat gatedEdges;
++    cv::bitwise_and(edges, expandedColorMask, gatedEdges);
++
++    // Dark/asphalt videos sometimes have weak color. Preserve strong edges as a
++    // fallback, but require a higher Canny threshold for that branch.
++    cv::Mat strongEdges;
++    cv::Canny(gray, strongEdges,
++              std::min(255, config_.cannyLow + 40),
++              std::min(255, config_.cannyHigh + 40));
++    cv::bitwise_or(gatedEdges, strongEdges, gatedEdges);
++
++    return gatedEdges;
++}
++
++cv::Mat LaneDetector::applyRegionOfInterest(const cv::Mat& image) const {
++    cv::Mat mask = cv::Mat::zeros(image.size(), CV_8UC1);
++    const int w = image.cols;
++    const int h = image.rows;
++
++    std::vector<cv::Point> polygon{
++        cv::Point(static_cast<int>(config_.roiBottomLeftX * w), h - 1),
++        cv::Point(static_cast<int>(config_.roiTopLeftX * w),
++                  static_cast<int>(config_.roiTopY * h)),
++        cv::Point(static_cast<int>(config_.roiTopRightX * w),
++                  static_cast<int>(config_.roiTopY * h)),
++        cv::Point(static_cast<int>(config_.roiBottomRightX * w), h - 1),
++    };
++
++    cv::fillConvexPoly(mask, polygon, cv::Scalar(255), cv::LINE_AA);
++
++    cv::Mat output;
++    cv::bitwise_and(image, mask, output);
++    return output;
++}
++
++LaneDetector::Observation LaneDetector::detectLineObservations(
++    const cv::Mat& roiEdges) const {
++    Observation observation;
++    std::vector<cv::Vec4i> segments;
++
++    const int minLineLength = std::max(20, roiEdges.cols / 25);
++    const int maxLineGap = std::max(15, roiEdges.cols / 60);
++    cv::HoughLinesP(roiEdges, segments, 1.0, CV_PI / 180.0, 25,
++                    minLineLength, maxLineGap);
++
++    std::vector<cv::Vec4i> leftSegments;
++    std::vector<cv::Vec4i> rightSegments;
++    const double centerX = roiEdges.cols * 0.5;
++
++    for (const cv::Vec4i& segment : segments) {
++        const double x1 = segment[0];
++        const double y1 = segment[1];
++        const double x2 = segment[2];
++        const double y2 = segment[3];
++        const double dx = x2 - x1;
++        const double dy = y2 - y1;
++
++        if (std::abs(dx) < kEpsilon) {
++            continue;
++        }
++
++        const double slope = dy / dx;
++        if (!std::isfinite(slope) || std::abs(slope) < config_.minAbsSlope) {
++            continue;
++        }
++
++        const double midpointX = (x1 + x2) * 0.5;
++        if (slope < 0.0 && midpointX < centerX) {
++            leftSegments.push_back(segment);
++        } else if (slope > 0.0 && midpointX > centerX) {
++            rightSegments.push_back(segment);
++        }
++    }
++
++    observation.leftSegmentCount = static_cast<int>(leftSegments.size());
++    observation.rightSegmentCount = static_cast<int>(rightSegments.size());
++    observation.left = fitLineModel(leftSegments);
++    observation.right = fitLineModel(rightSegments);
++    return observation;
++}
++
++std::optional<LaneDetector::LineModel> LaneDetector::fitLineModel(
++    const std::vector<cv::Vec4i>& segments) {
++    if (segments.empty()) {
++        return std::nullopt;
++    }
++
++    // Weighted average of x = a*y+b segment models. Long segments receive more
++    // weight. A second pass rejects clear outliers around the weighted mean.
++    struct Candidate {
++        double a;
++        double b;
++        double weight;
++    };
++
++    std::vector<Candidate> candidates;
++    candidates.reserve(segments.size());
++    for (const cv::Vec4i& s : segments) {
++        const double x1 = s[0];
++        const double y1 = s[1];
++        const double x2 = s[2];
++        const double y2 = s[3];
++        const double dy = y2 - y1;
++        if (std::abs(dy) < kEpsilon) {
++            continue;
++        }
++
++        const double a = (x2 - x1) / dy;
++        const double b = x1 - a * y1;
++        const double weight = std::hypot(x2 - x1, y2 - y1);
++        if (std::isfinite(a) && std::isfinite(b) && weight > 0.0) {
++            candidates.push_back({a, b, weight});
++        }
++    }
++
++    if (candidates.empty()) {
++        return std::nullopt;
++    }
++
++    auto weightedMean = [](const std::vector<Candidate>& values,
++                           bool useA) -> double {
++        double weightedSum = 0.0;
++        double totalWeight = 0.0;
++        for (const Candidate& value : values) {
++            weightedSum += (useA ? value.a : value.b) * value.weight;
++            totalWeight += value.weight;
++        }
++        return totalWeight > 0.0 ? weightedSum / totalWeight : 0.0;
++    };
++
++    const double meanA = weightedMean(candidates, true);
++    std::vector<double> deviations;
++    deviations.reserve(candidates.size());
++    for (const Candidate& c : candidates) {
++        deviations.push_back(std::abs(c.a - meanA));
++    }
++    std::nth_element(deviations.begin(),
++                     deviations.begin() + deviations.size() / 2,
++                     deviations.end());
++    const double medianDeviation = deviations[deviations.size() / 2];
++    const double allowedDeviation = std::max(0.12, medianDeviation * 2.5);
++
++    std::vector<Candidate> inliers;
++    for (const Candidate& c : candidates) {
++        if (std::abs(c.a - meanA) <= allowedDeviation) {
++            inliers.push_back(c);
++        }
++    }
++    if (inliers.empty()) {
++        inliers = candidates;
++    }
++
++    LineModel model;
++    model.a = weightedMean(inliers, true);
++    model.b = weightedMean(inliers, false);
++    model.missedFrames = 0;
++    if (!std::isfinite(model.a) || !std::isfinite(model.b)) {
++        return std::nullopt;
++    }
++    return model;
++}
++
++void LaneDetector::updateTrack(std::optional<LineModel>& track,
++                               const std::optional<LineModel>& observation) {
++    if (observation.has_value()) {
++        if (!track.has_value()) {
++            track = observation;
++        } else {
++            const double alpha = std::clamp(config_.smoothingAlpha, 0.0, 1.0);
++            track->a = alpha * observation->a + (1.0 - alpha) * track->a;
++            track->b = alpha * observation->b + (1.0 - alpha) * track->b;
++            track->missedFrames = 0;
++        }
++        return;
++    }
++
++    if (track.has_value()) {
++        ++track->missedFrames;
++        if (track->missedFrames > config_.maxMissedFrames) {
++            track.reset();
++        }
++    }
++}
++
++double LaneDetector::xAtY(const LineModel& line, double y) {
++    return line.a * y + line.b;
++}
++
++cv::Point LaneDetector::clippedPoint(double x, double y, const cv::Size& size) {
++    const int px = std::clamp(static_cast<int>(std::lround(x)),
++                              -size.width, size.width * 2);
++    const int py = std::clamp(static_cast<int>(std::lround(y)),
++                              0, size.height - 1);
++    return cv::Point(px, py);
++}
++
++std::string LaneDetector::stateText(LaneState state) {
++    switch (state) {
++        case LaneState::NoLane:
++            return "LANE NOT FOUND";
++        case LaneState::PartialLane:
++            return "PARTIAL LANE";
++        case LaneState::Tracking:
++            return "LANE CENTERED";
++        case LaneState::DepartingLeft:
++            return "WARNING: DEPARTING LEFT";
++        case LaneState::DepartingRight:
++            return "WARNING: DEPARTING RIGHT";
++    }
++    return "UNKNOWN";
++}
++
++LaneDetectionResult LaneDetector::process(const cv::Mat& frame) {
++    LaneDetectionResult result;
++    if (frame.empty()) {
++        result.message = stateText(result.state);
++        return result;
++    }
++
++    result.annotatedFrame = frame.clone();
++    result.edgeImage = buildLaneFeatures(frame);
++    result.roiImage = applyRegionOfInterest(result.edgeImage);
++
++    const Observation observation = detectLineObservations(result.roiImage);
++    result.leftObserved = observation.left.has_value();
++    result.rightObserved = observation.right.has_value();
++
++    updateTrack(leftTrack_, observation.left);
++    updateTrack(rightTrack_, observation.right);
++
++    const int h = frame.rows;
++    const int w = frame.cols;
++    const double bottomY = h - 1.0;
++    const double topY = config_.roiTopY * h;
++    const double referenceY = h * 0.90;
++
++    cv::Mat overlay = frame.clone();
++    bool leftDrawable = false;
++    bool rightDrawable = false;
++    cv::Point leftBottom;
++    cv::Point leftTop;
++    cv::Point rightBottom;
++    cv::Point rightTop;
++
++    if (leftTrack_.has_value()) {
++        leftBottom = clippedPoint(xAtY(*leftTrack_, bottomY), bottomY, frame.size());
++        leftTop = clippedPoint(xAtY(*leftTrack_, topY), topY, frame.size());
++        leftDrawable = leftBottom.x < w && leftTop.x < w;
++        if (leftDrawable) {
++            cv::line(result.annotatedFrame, leftBottom, leftTop,
++                     cv::Scalar(0, 255, 255), 6, cv::LINE_AA);
++        }
++    }
++
++    if (rightTrack_.has_value()) {
++        rightBottom = clippedPoint(xAtY(*rightTrack_, bottomY), bottomY, frame.size());
++        rightTop = clippedPoint(xAtY(*rightTrack_, topY), topY, frame.size());
++        rightDrawable = rightBottom.x >= 0 && rightTop.x >= 0;
++        if (rightDrawable) {
++            cv::line(result.annotatedFrame, rightBottom, rightTop,
++                     cv::Scalar(0, 255, 255), 6, cv::LINE_AA);
++        }
++    }
++
++    if (leftTrack_.has_value() && rightTrack_.has_value()) {
++        const double leftX = xAtY(*leftTrack_, referenceY);
++        const double rightX = xAtY(*rightTrack_, referenceY);
++        const double laneWidth = rightX - leftX;
++
++        // Reject geometrically impossible pairings before computing a warning.
++        const bool geometryValid = laneWidth > w * 0.20 && laneWidth < w * 0.95 &&
++                                   leftX < w * 0.62 && rightX > w * 0.38;
++        if (geometryValid) {
++            const double laneCenter = (leftX + rightX) * 0.5;
++            const double vehicleCenter =
++                w * (0.5 + config_.cameraCenterOffsetRatio);
++            result.normalizedOffset =
++                (vehicleCenter - laneCenter) / (laneWidth * 0.5);
++
++            if (result.normalizedOffset < -config_.departureThreshold) {
++                result.state = LaneState::DepartingLeft;
++            } else if (result.normalizedOffset > config_.departureThreshold) {
++                result.state = LaneState::DepartingRight;
++            } else {
++                result.state = LaneState::Tracking;
++            }
++
++            if (leftDrawable && rightDrawable) {
++                std::vector<cv::Point> lanePolygon{
++                    leftBottom, rightBottom, rightTop, leftTop};
++                cv::fillConvexPoly(overlay, lanePolygon,
++                                   cv::Scalar(0, 180, 0), cv::LINE_AA);
++                cv::addWeighted(overlay, 0.24, result.annotatedFrame, 0.76,
++                                0.0, result.annotatedFrame);
++                // Repaint lines after blending.
++                cv::line(result.annotatedFrame, leftBottom, leftTop,
++                         cv::Scalar(0, 255, 255), 6, cv::LINE_AA);
++                cv::line(result.annotatedFrame, rightBottom, rightTop,
++                         cv::Scalar(0, 255, 255), 6, cv::LINE_AA);
++            }
++
++            const int segmentCount = observation.leftSegmentCount +
++                                     observation.rightSegmentCount;
++            const double segmentScore = std::min(1.0, segmentCount / 12.0);
++            const double freshnessScore =
++                1.0 - (leftTrack_->missedFrames + rightTrack_->missedFrames) /
++                          static_cast<double>(2 * (config_.maxMissedFrames + 1));
++            result.confidence = std::clamp(0.35 + 0.45 * segmentScore +
++                                               0.20 * freshnessScore,
++                                           0.0, 1.0);
++        } else {
++            result.state = LaneState::PartialLane;
++            result.confidence = 0.25;
++        }
++    } else if (leftTrack_.has_value() || rightTrack_.has_value()) {
++        result.state = LaneState::PartialLane;
++        result.confidence = 0.30;
++    } else {
++        result.state = LaneState::NoLane;
++        result.confidence = 0.0;
++    }
++
++    result.message = stateText(result.state);
++
++    const bool warning = result.state == LaneState::DepartingLeft ||
++                         result.state == LaneState::DepartingRight;
++    const cv::Scalar textColor = warning ? cv::Scalar(0, 0, 255)
++                                         : cv::Scalar(0, 255, 0);
++
++    cv::rectangle(result.annotatedFrame, cv::Point(18, 18),
++                  cv::Point(std::min(w - 18, 720), 118),
++                  cv::Scalar(20, 20, 20), cv::FILLED);
++    cv::putText(result.annotatedFrame, result.message, cv::Point(35, 58),
++                cv::FONT_HERSHEY_SIMPLEX, 0.85, textColor, 2, cv::LINE_AA);
++
++    std::ostringstream info;
++    info << std::fixed << std::setprecision(2)
++         << "offset=" << result.normalizedOffset
++         << "  confidence=" << result.confidence;
++    cv::putText(result.annotatedFrame, info.str(), cv::Point(35, 94),
++                cv::FONT_HERSHEY_SIMPLEX, 0.62, cv::Scalar(230, 230, 230),
++                1, cv::LINE_AA);
++
++    // Visual vehicle/camera center marker.
++    const int vehicleCenterX = static_cast<int>(
++        w * (0.5 + config_.cameraCenterOffsetRatio));
++    cv::line(result.annotatedFrame,
++             cv::Point(vehicleCenterX, static_cast<int>(h * 0.84)),
++             cv::Point(vehicleCenterX, h - 1),
++             cv::Scalar(255, 120, 0), 2, cv::LINE_AA);
++
++    return result;
++}

@@ -1,0 +1,526 @@
+#include "LaneDetector.h"
+
+#include <opencv2/imgproc.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <iomanip>
+#include <numeric>
+#include <sstream>
+
+LaneDetector::LaneDetector(LaneDetectorConfig config) : config_(config) {}
+
+void LaneDetector::reset() {
+    leftTrack_.reset();
+    rightTrack_.reset();
+}
+
+cv::Mat LaneDetector::buildLaneFeatures(const cv::Mat& frame) const {
+    // CLAHE keeps lane paint distinguishable when a part of the image is
+    // overexposed, unlike a single global brightness threshold.
+    cv::Mat lab;
+    cv::cvtColor(frame, lab, cv::COLOR_BGR2Lab);
+    std::vector<cv::Mat> labChannels;
+    cv::split(lab, labChannels);
+    cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE(
+        std::max(0.1, config_.claheClipLimit), cv::Size(8, 8));
+    cv::Mat normalizedL;
+    clahe->apply(labChannels[0], normalizedL);
+
+    cv::Mat hls;
+    cv::cvtColor(frame, hls, cv::COLOR_BGR2HLS);
+
+    cv::Mat whiteMask;
+    cv::Mat yellowMask;
+    cv::inRange(hls, cv::Scalar(0, 175, 0), cv::Scalar(180, 255, 150), whiteMask);
+    cv::inRange(hls, cv::Scalar(10, 70, 70), cv::Scalar(45, 255, 255), yellowMask);
+
+    cv::Mat laneColorMask;
+    cv::bitwise_or(whiteMask, yellowMask, laneColorMask);
+
+    int blockSize = std::max(3, config_.adaptiveBlockSize | 1);
+    cv::Mat brightMask;
+    cv::adaptiveThreshold(normalizedL, brightMask, 255,
+                          cv::ADAPTIVE_THRESH_GAUSSIAN_C, cv::THRESH_BINARY,
+                          blockSize, config_.adaptiveThresholdBias);
+
+    cv::Mat blurred;
+    cv::GaussianBlur(normalizedL, blurred, cv::Size(5, 5), 0.0);
+    cv::Mat edges;
+    cv::Canny(blurred, edges, config_.cannyLow, config_.cannyHigh);
+
+    cv::Mat gradX16, gradientMask;
+    cv::Sobel(blurred, gradX16, CV_16S, 1, 0, 3);
+    cv::Mat absGradX;
+    cv::convertScaleAbs(gradX16, absGradX);
+    cv::threshold(absGradX, gradientMask, 45, 255, cv::THRESH_BINARY);
+
+    cv::Mat appearanceMask;
+    cv::bitwise_or(laneColorMask, brightMask, appearanceMask);
+    cv::dilate(appearanceMask, appearanceMask,
+               cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5)));
+
+    // A feature must have both marking-like appearance and edge/gradient
+    // evidence. This eliminates much of the random texture on gravel roads.
+    cv::Mat edgeEvidence;
+    cv::bitwise_or(edges, gradientMask, edgeEvidence);
+    cv::Mat features;
+    cv::bitwise_and(edgeEvidence, appearanceMask, features);
+
+    const int openKernel = std::max(1, config_.textureOpenKernel | 1);
+    cv::morphologyEx(features, features, cv::MORPH_OPEN,
+                     cv::getStructuringElement(cv::MORPH_RECT,
+                                               cv::Size(openKernel, openKernel)));
+    cv::morphologyEx(features, features, cv::MORPH_CLOSE,
+                     cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 9)));
+
+    return features;
+}
+
+cv::Mat LaneDetector::applyRegionOfInterest(const cv::Mat& image) const {
+    cv::Mat mask = cv::Mat::zeros(image.size(), CV_8UC1);
+    const int w = image.cols;
+    const int h = image.rows;
+
+    std::vector<cv::Point> polygon{
+        cv::Point(static_cast<int>(config_.roiBottomLeftX * w), h - 1),
+        cv::Point(static_cast<int>(config_.roiTopLeftX * w),
+                  static_cast<int>(config_.roiTopY * h)),
+        cv::Point(static_cast<int>(config_.roiTopRightX * w),
+                  static_cast<int>(config_.roiTopY * h)),
+        cv::Point(static_cast<int>(config_.roiBottomRightX * w), h - 1),
+    };
+
+    cv::fillConvexPoly(mask, polygon, cv::Scalar(255), cv::LINE_AA);
+
+    cv::Mat output;
+    cv::bitwise_and(image, mask, output);
+    return output;
+}
+
+LaneDetector::Observation LaneDetector::detectLineObservations(
+    const cv::Mat& roiEdges) const {
+    Observation observation;
+    std::vector<cv::Vec4i> segments;
+    const int minLineLength = std::max(20, roiEdges.cols / 25);
+    const int maxLineGap = std::max(15, roiEdges.cols / 60);
+    cv::HoughLinesP(roiEdges, segments, 1.0, CV_PI / 180.0, 25,
+                    minLineLength, maxLineGap);
+
+    std::vector<cv::Vec4i> leftSegments;
+    std::vector<cv::Vec4i> rightSegments;
+    const double centerX = roiEdges.cols * 0.5;
+    for (const cv::Vec4i& segment : segments) {
+        const double dx = segment[2] - segment[0];
+        const double dy = segment[3] - segment[1];
+        if (std::abs(dx) < 1e-6) continue;
+        const double slope = dy / dx;
+        if (!std::isfinite(slope) || std::abs(slope) < config_.minAbsSlope) continue;
+
+        const double midpointX = (segment[0] + segment[2]) * 0.5;
+        if (slope < 0.0 && midpointX < centerX) {
+            leftSegments.push_back(segment);
+        } else if (slope > 0.0 && midpointX > centerX) {
+            rightSegments.push_back(segment);
+        }
+    }
+
+    observation.leftSegmentCount = static_cast<int>(leftSegments.size());
+    observation.rightSegmentCount = static_cast<int>(rightSegments.size());
+    observation.left = fitStraightModel(leftSegments, roiEdges.size());
+    observation.right = fitStraightModel(rightSegments, roiEdges.size());
+    return observation;
+}
+
+std::optional<LaneDetector::CurveModel> LaneDetector::fitStraightModel(
+    const std::vector<cv::Vec4i>& segments, const cv::Size& imageSize) {
+    if (segments.empty() || imageSize.width <= 0 || imageSize.height <= 0) {
+        return std::nullopt;
+    }
+
+    std::vector<cv::Point> points;
+    points.reserve(segments.size() * 2);
+    for (const cv::Vec4i& segment : segments) {
+        points.emplace_back(segment[0], segment[1]);
+        points.emplace_back(segment[2], segment[3]);
+    }
+
+    cv::Vec4f line;
+    cv::fitLine(points, line, cv::DIST_L1, 0.0, 0.01, 0.01);
+    if (std::abs(line[1]) < 1e-6f) return std::nullopt;
+
+    const double pixelSlope = line[0] / line[1];  // x = pixelSlope*y + intercept
+    const double intercept = line[2] - pixelSlope * line[3];
+    CurveModel model;
+    model.a = 0.0;
+    model.b = pixelSlope * imageSize.height / imageSize.width;
+    model.c = intercept / imageSize.width;
+    model.sampleCount = static_cast<int>(points.size());
+    model.inlierCount = model.sampleCount;
+    double totalResidual = 0.0;
+    for (const cv::Point& point : points) {
+        totalResidual += std::abs(point.x - (pixelSlope * point.y + intercept)) /
+                         imageSize.width;
+    }
+    model.meanResidual = totalResidual / points.size();
+    return (std::isfinite(model.b) && std::isfinite(model.c))
+               ? std::optional<CurveModel>(model)
+               : std::nullopt;
+}
+
+std::vector<cv::Point> LaneDetector::collectLanePixels(const cv::Mat& roiEdges,
+                                                        bool leftSide) const {
+    if (roiEdges.empty() || roiEdges.type() != CV_8UC1) return {};
+
+    const int width = roiEdges.cols;
+    const int height = roiEdges.rows;
+    // Use only the nearest image band for the initial seed. On a bend, a lane
+    // marking crosses many columns over the entire lower half; collapsing that
+    // whole region into one histogram destroys the actual bottom position.
+    const int seedBandHeight = std::clamp(
+        static_cast<int>(std::lround(height * config_.seedBandHeightRatio)),
+        std::max(12, height / 12), std::max(12, height / 3));
+    cv::Mat histogram;
+    cv::reduce(roiEdges.rowRange(height - seedBandHeight, height), histogram, 0,
+               cv::REDUCE_SUM, CV_32F);
+    cv::GaussianBlur(histogram, histogram, cv::Size(15, 1), 0.0);
+
+    // Restrict the seed to the expected lower left/right boundary areas. This
+    // prevents central dashed-line fragments from becoming both boundaries.
+    const int searchStart = leftSide ?
+        std::max(0, static_cast<int>(std::lround(width * config_.roiBottomLeftX))) :
+        std::max(0, static_cast<int>(std::lround(width * 0.52)));
+    const int searchEnd = leftSide ?
+        std::min(width, static_cast<int>(std::lround(width * 0.48))) :
+        std::min(width, static_cast<int>(std::lround(width * config_.roiBottomRightX)));
+    if (searchEnd <= searchStart) return {};
+
+    const double expectedX = width * (leftSide ? config_.leftSeedXRatio
+                                               : config_.rightSeedXRatio);
+    int centerX = -1;
+    double bestScore = 0.0;
+    for (int x = searchStart; x < searchEnd; ++x) {
+        const double evidence = histogram.at<float>(0, x);
+        if (evidence <= 0.0) continue;
+        // A weak positional prior breaks ties between the many columns of a
+        // diagonal marking without overriding image evidence.
+        const double distancePenalty = std::abs(x - expectedX) / width;
+        const double score = evidence * (1.0 - 0.35 * distancePenalty);
+        if (score > bestScore) {
+            bestScore = score;
+            centerX = x;
+        }
+    }
+    if (centerX < 0) return {};
+
+    const cv::Range side = leftSide ? cv::Range(0, width / 2)
+                                    : cv::Range(width / 2, width);
+    const int windowCount = std::max(4, config_.slidingWindowCount);
+    const int windowHeight = std::max(1, height / windowCount);
+    const int halfWidth = std::max(8, config_.slidingWindowHalfWidth);
+    const int minPixels = std::max(3, config_.minimumPixelsPerWindow);
+    std::vector<cv::Point> lanePixels;
+
+    for (int level = 0; level < windowCount; ++level) {
+        const int yHigh = height - level * windowHeight;
+        const int yLow = level == windowCount - 1 ? 0 : yHigh - windowHeight;
+        const int xLow = std::max(side.start, centerX - halfWidth);
+        const int xHigh = std::min(side.end, centerX + halfWidth + 1);
+        if (xHigh <= xLow || yHigh <= yLow) continue;
+
+        const cv::Rect window(xLow, yLow, xHigh - xLow, yHigh - yLow);
+        std::vector<cv::Point> localPixels;
+        cv::findNonZero(roiEdges(window), localPixels);
+        if (localPixels.empty()) continue;
+
+        std::vector<int> xValues;
+        xValues.reserve(localPixels.size());
+        for (cv::Point point : localPixels) {
+            point += window.tl();
+            lanePixels.push_back(point);
+            xValues.push_back(point.x);
+        }
+
+        // Median is insensitive to a few bright gravel pixels. Recentring only
+        // after enough evidence prevents a single noisy level from steering it.
+        if (static_cast<int>(xValues.size()) >= minPixels) {
+            const std::size_t middle = xValues.size() / 2;
+            std::nth_element(xValues.begin(), xValues.begin() + middle,
+                             xValues.end());
+            centerX = xValues[middle];
+        }
+    }
+    return lanePixels;
+}
+
+std::optional<LaneDetector::CurveModel> LaneDetector::fitCurveModel(
+    const std::vector<cv::Point>& points, const cv::Size& imageSize) {
+    if (points.size() < 6 || imageSize.width <= 0 || imageSize.height <= 0) {
+        return std::nullopt;
+    }
+
+    std::vector<cv::Point> inliers = points;
+    CurveModel model;
+    for (int pass = 0; pass < 2; ++pass) {
+        cv::Mat design(static_cast<int>(inliers.size()), 3, CV_64F);
+        cv::Mat values(static_cast<int>(inliers.size()), 1, CV_64F);
+        for (std::size_t i = 0; i < inliers.size(); ++i) {
+            const double y = inliers[i].y / static_cast<double>(imageSize.height);
+            design.at<double>(static_cast<int>(i), 0) = y * y;
+            design.at<double>(static_cast<int>(i), 1) = y;
+            design.at<double>(static_cast<int>(i), 2) = 1.0;
+            values.at<double>(static_cast<int>(i), 0) =
+                inliers[i].x / static_cast<double>(imageSize.width);
+        }
+        cv::Mat coefficients;
+        if (!cv::solve(design, values, coefficients, cv::DECOMP_SVD)) {
+            return std::nullopt;
+        }
+        model.a = coefficients.at<double>(0, 0);
+        model.b = coefficients.at<double>(1, 0);
+        model.c = coefficients.at<double>(2, 0);
+
+        std::vector<double> residuals;
+        residuals.reserve(inliers.size());
+        for (const cv::Point& point : inliers) {
+            const double y = point.y / static_cast<double>(imageSize.height);
+            const double estimate = model.a * y * y + model.b * y + model.c;
+            residuals.push_back(std::abs(point.x / static_cast<double>(imageSize.width) - estimate));
+        }
+        const double meanResidual = std::accumulate(residuals.begin(), residuals.end(), 0.0) /
+                                    std::max<std::size_t>(1, residuals.size());
+        const double threshold = std::max(0.018, meanResidual * 2.5);
+        std::vector<cv::Point> filtered;
+        for (std::size_t i = 0; i < inliers.size(); ++i) {
+            if (residuals[i] <= threshold) filtered.push_back(inliers[i]);
+        }
+        model.meanResidual = meanResidual;
+        if (filtered.size() < 6 || filtered.size() == inliers.size()) break;
+        inliers.swap(filtered);
+    }
+
+    model.inlierCount = static_cast<int>(inliers.size());
+    model.sampleCount = static_cast<int>(points.size());
+    model.missedFrames = 0;
+    if (!std::isfinite(model.a) || !std::isfinite(model.b) ||
+        !std::isfinite(model.c)) return std::nullopt;
+    return model;
+}
+
+void LaneDetector::updateTrack(std::optional<CurveModel>& track,
+                               const std::optional<CurveModel>& observation) {
+    if (observation.has_value()) {
+        if (!track.has_value()) {
+            track = observation;
+        } else {
+            const double alpha = std::clamp(config_.smoothingAlpha, 0.0, 1.0);
+            track->a = alpha * observation->a + (1.0 - alpha) * track->a;
+            track->b = alpha * observation->b + (1.0 - alpha) * track->b;
+            track->c = alpha * observation->c + (1.0 - alpha) * track->c;
+            track->inlierCount = observation->inlierCount;
+            track->sampleCount = observation->sampleCount;
+            track->meanResidual = observation->meanResidual;
+            track->missedFrames = 0;
+        }
+        return;
+    }
+
+    if (track.has_value()) {
+        ++track->missedFrames;
+        if (track->missedFrames > config_.maxMissedFrames) {
+            track.reset();
+        }
+    }
+}
+
+double LaneDetector::xAtY(const CurveModel& curve, double y,
+                          const cv::Size& imageSize) {
+    const double normalizedY = y / std::max(1, imageSize.height);
+    return imageSize.width * (curve.a * normalizedY * normalizedY +
+                              curve.b * normalizedY + curve.c);
+}
+
+cv::Point LaneDetector::clippedPoint(double x, double y, const cv::Size& size) {
+    const int px = std::clamp(static_cast<int>(std::lround(x)),
+                              -size.width, size.width * 2);
+    const int py = std::clamp(static_cast<int>(std::lround(y)),
+                              0, size.height - 1);
+    return cv::Point(px, py);
+}
+
+std::string LaneDetector::stateText(LaneState state) {
+    switch (state) {
+        case LaneState::NoLane:
+            return "LANE NOT FOUND";
+        case LaneState::PartialLane:
+            return "PARTIAL LANE";
+        case LaneState::Tracking:
+            return "LANE CENTERED";
+        case LaneState::DepartingLeft:
+            return "WARNING: DEPARTING LEFT";
+        case LaneState::DepartingRight:
+            return "WARNING: DEPARTING RIGHT";
+    }
+    return "UNKNOWN";
+}
+
+LaneDetectionResult LaneDetector::process(const cv::Mat& frame) {
+    LaneDetectionResult result;
+    if (frame.empty()) {
+        result.message = stateText(result.state);
+        return result;
+    }
+
+    result.annotatedFrame = frame.clone();
+    result.edgeImage = buildLaneFeatures(frame);
+    result.roiImage = applyRegionOfInterest(result.edgeImage);
+
+    const Observation observation = detectLineObservations(result.roiImage);
+    result.leftObserved = observation.left.has_value();
+    result.rightObserved = observation.right.has_value();
+
+    updateTrack(leftTrack_, observation.left);
+    updateTrack(rightTrack_, observation.right);
+
+    const int h = frame.rows;
+    const int w = frame.cols;
+    const double bottomY = h - 1.0;
+    const double topY = config_.roiTopY * h;
+    const double referenceY = h * 0.90;
+
+    cv::Mat overlay = frame.clone();
+    bool leftDrawable = false;
+    bool rightDrawable = false;
+    std::vector<cv::Point> leftCurve;
+    std::vector<cv::Point> rightCurve;
+    auto makeCurve = [&](const CurveModel& curve) {
+        std::vector<cv::Point> polyline;
+        constexpr int kCurveSteps = 48;
+        polyline.reserve(kCurveSteps + 1);
+        for (int step = 0; step <= kCurveSteps; ++step) {
+            const double y = topY + (bottomY - topY) * step / kCurveSteps;
+            polyline.push_back(clippedPoint(xAtY(curve, y, frame.size()), y,
+                                            frame.size()));
+        }
+        return polyline;
+    };
+
+    if (leftTrack_.has_value()) {
+        leftCurve = makeCurve(*leftTrack_);
+        leftDrawable = !leftCurve.empty() &&
+                       leftCurve.front().x >= 0 && leftCurve.back().x < w;
+        if (leftDrawable) {
+            cv::polylines(result.annotatedFrame, leftCurve, false,
+                          cv::Scalar(0, 255, 255), 6, cv::LINE_AA);
+        }
+    }
+
+    if (rightTrack_.has_value()) {
+        rightCurve = makeCurve(*rightTrack_);
+        rightDrawable = !rightCurve.empty() &&
+                        rightCurve.front().x >= 0 && rightCurve.back().x < w;
+        if (rightDrawable) {
+            cv::polylines(result.annotatedFrame, rightCurve, false,
+                          cv::Scalar(0, 255, 255), 6, cv::LINE_AA);
+        }
+    }
+
+    if (leftTrack_.has_value() && rightTrack_.has_value()) {
+        const double leftX = xAtY(*leftTrack_, referenceY, frame.size());
+        const double rightX = xAtY(*rightTrack_, referenceY, frame.size());
+        const double laneWidth = rightX - leftX;
+
+        // Reject geometrically impossible pairings before computing a warning.
+        const bool geometryValid = laneWidth > w * 0.20 && laneWidth < w * 0.95 &&
+                                   leftX < w * 0.62 && rightX > w * 0.38;
+        if (geometryValid) {
+            const double laneCenter = (leftX + rightX) * 0.5;
+            const double vehicleCenter =
+                w * (0.5 + config_.cameraCenterOffsetRatio);
+            result.normalizedOffset =
+                (vehicleCenter - laneCenter) / (laneWidth * 0.5);
+
+            const int sampleCount = leftTrack_->sampleCount + rightTrack_->sampleCount;
+            const int inlierCount = leftTrack_->inlierCount + rightTrack_->inlierCount;
+            const double densityScore = std::min(1.0, sampleCount / 24.0);
+            const double inlierScore = sampleCount > 0
+                                           ? inlierCount / static_cast<double>(sampleCount)
+                                           : 0.0;
+            const double meanResidual = (leftTrack_->meanResidual +
+                                         rightTrack_->meanResidual) * 0.5;
+            const double residualScore = std::clamp(1.0 - meanResidual / 0.06,
+                                                    0.0, 1.0);
+            const double freshnessScore = 1.0 -
+                (leftTrack_->missedFrames + rightTrack_->missedFrames) /
+                static_cast<double>(2 * (config_.maxMissedFrames + 1));
+            result.confidence = std::clamp(0.30 * densityScore + 0.30 * inlierScore +
+                                               0.25 * residualScore + 0.15 * freshnessScore,
+                                           0.0, 1.0);
+
+            if (result.confidence < config_.minimumWarningConfidence) {
+                result.state = LaneState::PartialLane;
+            } else if (result.normalizedOffset < -config_.departureThreshold) {
+                result.state = LaneState::DepartingLeft;
+            } else if (result.normalizedOffset > config_.departureThreshold) {
+                result.state = LaneState::DepartingRight;
+            } else {
+                result.state = LaneState::Tracking;
+            }
+
+            if (leftDrawable && rightDrawable) {
+                std::vector<cv::Point> lanePolygon = leftCurve;
+                lanePolygon.insert(lanePolygon.end(), rightCurve.rbegin(),
+                                   rightCurve.rend());
+                cv::fillPoly(overlay, std::vector<std::vector<cv::Point>>{lanePolygon},
+                             cv::Scalar(0, 180, 0), cv::LINE_AA);
+                cv::addWeighted(overlay, 0.24, result.annotatedFrame, 0.76,
+                                0.0, result.annotatedFrame);
+                // Repaint lines after blending.
+                cv::polylines(result.annotatedFrame, leftCurve, false,
+                              cv::Scalar(0, 255, 255), 6, cv::LINE_AA);
+                cv::polylines(result.annotatedFrame, rightCurve, false,
+                              cv::Scalar(0, 255, 255), 6, cv::LINE_AA);
+            }
+        } else {
+            result.state = LaneState::PartialLane;
+            result.confidence = 0.25;
+        }
+    } else if (leftTrack_.has_value() || rightTrack_.has_value()) {
+        result.state = LaneState::PartialLane;
+        result.confidence = 0.30;
+    } else {
+        result.state = LaneState::NoLane;
+        result.confidence = 0.0;
+    }
+
+    result.message = stateText(result.state);
+
+    const bool warning = result.state == LaneState::DepartingLeft ||
+                         result.state == LaneState::DepartingRight;
+    const cv::Scalar textColor = warning ? cv::Scalar(0, 0, 255)
+                                         : cv::Scalar(0, 255, 0);
+
+    cv::rectangle(result.annotatedFrame, cv::Point(18, 18),
+                  cv::Point(std::min(w - 18, 720), 118),
+                  cv::Scalar(20, 20, 20), cv::FILLED);
+    cv::putText(result.annotatedFrame, result.message, cv::Point(35, 58),
+                cv::FONT_HERSHEY_SIMPLEX, 0.85, textColor, 2, cv::LINE_AA);
+
+    std::ostringstream info;
+    info << std::fixed << std::setprecision(2)
+         << "offset=" << result.normalizedOffset
+         << "  confidence=" << result.confidence;
+    cv::putText(result.annotatedFrame, info.str(), cv::Point(35, 94),
+                cv::FONT_HERSHEY_SIMPLEX, 0.62, cv::Scalar(230, 230, 230),
+                1, cv::LINE_AA);
+
+    // Visual vehicle/camera center marker.
+    const int vehicleCenterX = static_cast<int>(
+        w * (0.5 + config_.cameraCenterOffsetRatio));
+    cv::line(result.annotatedFrame,
+             cv::Point(vehicleCenterX, static_cast<int>(h * 0.84)),
+             cv::Point(vehicleCenterX, h - 1),
+             cv::Scalar(255, 120, 0), 2, cv::LINE_AA);
+
+    return result;
+}
