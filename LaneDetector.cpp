@@ -119,6 +119,24 @@ cv::Mat LaneDetector::applyRegionOfInterest(const cv::Mat& image) const {
         cv::Point(static_cast<int>(config_.roiBottomRightX * w), h - 1),
     };
 
+    if (config_.dynamicRoi && leftTrack_.has_value() && rightTrack_.has_value() &&
+        leftTrack_->missedFrames == 0 && rightTrack_->missedFrames == 0) {
+        const double topY = config_.roiTopY * h;
+        const double margin = config_.dynamicRoiMarginRatio * w;
+        const double leftBottom = xAtY(*leftTrack_, h - 1.0, image.size());
+        const double rightBottom = xAtY(*rightTrack_, h - 1.0, image.size());
+        const double leftTop = xAtY(*leftTrack_, topY, image.size());
+        const double rightTop = xAtY(*rightTrack_, topY, image.size());
+        if (rightBottom - leftBottom > w * 0.18 && rightTop - leftTop > w * 0.04) {
+            polygon = {
+                clippedPoint(leftBottom - margin, h - 1.0, image.size()),
+                clippedPoint(leftTop - margin * 0.55, topY, image.size()),
+                clippedPoint(rightTop + margin * 0.55, topY, image.size()),
+                clippedPoint(rightBottom + margin, h - 1.0, image.size()),
+            };
+        }
+    }
+
     cv::fillConvexPoly(mask, polygon, cv::Scalar(255), cv::LINE_AA);
 
     cv::Mat output;
