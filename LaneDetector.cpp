@@ -158,6 +158,17 @@ LaneDetector::Observation LaneDetector::detectLineObservations(
             colorSupport = supported / static_cast<double>(std::max(1, iterator.count));
         }
         if (colorSupport < config_.minimumColorSupport) continue;
+        const std::optional<CurveModel>& prediction =
+            slope < 0.0 ? leftTrack_ : rightTrack_;
+        if (prediction.has_value() &&
+            prediction->missedFrames <= config_.maxMissedFrames) {
+            const double predictedX = xAtY(*prediction, (segment[1] + segment[3]) * 0.5,
+                                           roiEdges.size());
+            if (std::abs(midpointX - predictedX) >
+                roiEdges.cols * config_.trackSearchBandRatio) {
+                continue;
+            }
+        }
         if (slope < 0.0 && midpointX < centerX) {
             leftSegments.push_back(segment);
         } else if (slope > 0.0 && midpointX > centerX) {
