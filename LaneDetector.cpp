@@ -47,7 +47,26 @@ cv::Mat LaneDetector::buildLaneFeatures(const cv::Mat& frame) const {
     cv::Mat blurred;
     cv::GaussianBlur(normalizedL, blurred, cv::Size(5, 5), 0.0);
     cv::Mat edges;
-    cv::Canny(blurred, edges, config_.cannyLow, config_.cannyHigh);
+    int cannyLow = config_.cannyLow;
+    int cannyHigh = config_.cannyHigh;
+    if (config_.adaptiveCanny) {
+        int histogram[256]{};
+        for (int row = 0; row < blurred.rows; ++row) {
+            const uchar* values = blurred.ptr<uchar>(row);
+            for (int column = 0; column < blurred.cols; ++column) ++histogram[values[column]];
+        }
+        const int target = blurred.rows * blurred.cols / 2;
+        int cumulative = 0;
+        int median = 0;
+        for (; median < 256; ++median) {
+            cumulative += histogram[median];
+            if (cumulative >= target) break;
+        }
+        cannyLow = std::clamp(static_cast<int>(median * config_.cannyMedianScale), 20, 180);
+        cannyHigh = std::clamp(static_cast<int>(median * config_.cannyHighScale),
+                               cannyLow + 20, 240);
+    }
+    cv::Canny(blurred, edges, cannyLow, cannyHigh);
 
     cv::Mat gradX16, gradientMask;
     cv::Sobel(blurred, gradX16, CV_16S, 1, 0, 3);
@@ -138,9 +157,34 @@ std::optional<LaneDetector::CurveModel> LaneDetector::fitStraightModel(
         return std::nullopt;
     }
 
+    std::vector<cv::Vec4i> inlierSegments = segments;
+    if (segments.size() >= 3) {
+        double bestScore = -1.0;
+        std::vector<cv::Vec4i> bestInliers;
+        const double threshold = imageSize.width * 0.035;
+        for (const cv::Vec4i& hypothesis : segments) {
+            const double dy = hypothesis[3] - hypothesis[1];
+            if (std::abs(dy) < 1e-6) continue;
+            const double slope = (hypothesis[2] - hypothesis[0]) / dy;
+            const double intercept = hypothesis[0] - slope * hypothesis[1];
+            std::vector<cv::Vec4i> inliers;
+            double score = 0.0;
+            for (const cv::Vec4i& segment : segments) {
+                const double error1 = std::abs(segment[0] - (slope * segment[1] + intercept));
+                const double error2 = std::abs(segment[2] - (slope * segment[3] + intercept));
+                if (std::max(error1, error2) <= threshold) {
+                    inliers.push_back(segment);
+                    score += std::hypot(segment[2] - segment[0], segment[3] - segment[1]);
+                }
+            }
+            if (score > bestScore) { bestScore = score; bestInliers.swap(inliers); }
+        }
+        if (bestInliers.size() >= 3) inlierSegments.swap(bestInliers);
+    }
+
     std::vector<cv::Point> points;
-    points.reserve(segments.size() * 2);
-    for (const cv::Vec4i& segment : segments) {
+    points.reserve(inlierSegments.size() * 2);
+    for (const cv::Vec4i& segment : inlierSegments) {
         points.emplace_back(segment[0], segment[1]);
         points.emplace_back(segment[2], segment[3]);
     }
@@ -155,8 +199,8 @@ std::optional<LaneDetector::CurveModel> LaneDetector::fitStraightModel(
     model.a = 0.0;
     model.b = pixelSlope * imageSize.height / imageSize.width;
     model.c = intercept / imageSize.width;
-    model.sampleCount = static_cast<int>(points.size());
-    model.inlierCount = model.sampleCount;
+    model.sampleCount = static_cast<int>(segments.size() * 2);
+    model.inlierCount = static_cast<int>(points.size());
     double totalResidual = 0.0;
     for (const cv::Point& point : points) {
         totalResidual += std::abs(point.x - (pixelSlope * point.y + intercept)) /

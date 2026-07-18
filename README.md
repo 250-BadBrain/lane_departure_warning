@@ -77,7 +77,10 @@ Windows Release 版本通常位于：
 - `roiTopY`：ROI 顶边高度，摄像头俯仰变化时最常调
 - `roiTopLeftX` / `roiTopRightX`：远端车道区域宽度
 - `cannyLow` / `cannyHigh`：边缘灵敏度
+- `adaptiveCanny`：启用后按当前帧 CLAHE 亮度中位数动态设置 Canny 阈值，适合连续帧曝光变化较大的视频
+- `cannyMedianScale` / `cannyHighScale`：自适应 Canny 的低、高阈值比例；砂石纹理误检多时可适当提高比例
 - `minAbsSlope`：过滤近似水平的非车道线段
+- Hough 候选线段会先进行 RANSAC 内点筛选，再做直线拟合；短线、护栏和局部纹理不会轻易拉偏车道边界
 - `smoothingAlpha`：车道线跟随速度与稳定性的权衡
 - `departureThreshold`：偏离报警阈值
 - `cameraCenterOffsetRatio`：摄像头未安装在车体中心时用于校正

@@ -16,6 +16,9 @@ struct LaneDetectorConfig {
 
     int cannyLow = 60;
     int cannyHigh = 180;
+    bool adaptiveCanny = true;
+    double cannyMedianScale = 0.66;
+    double cannyHighScale = 1.33;
     double minAbsSlope = 0.45;
 
     // Local contrast normalization and morphology make markings more visible
